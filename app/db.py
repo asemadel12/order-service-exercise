@@ -63,19 +63,21 @@ def init():
 def save_order(
     customer_id: str, request_id: str, provider_order_id: str,
     lines: list[dict], total: float, charged: float,
-) -> int:
-    """Insert a confirmed order with its lines and return its id."""
-    connection = connect()
-    cursor = connection.execute(
-        "INSERT INTO orders (customer_id, request_id, status, provider_order_id, total, charged, created_at)"
-        " VALUES (?, ?, 'confirmed', ?, ?, ?, ?)",
-        (customer_id, request_id, provider_order_id, total, charged, clock.timestamp()),
-    )
-    order_id = cursor.lastrowid
-    _insert_lines(connection, order_id, lines)
-    connection.commit()
-    connection.close()
-    return order_id
+) -> tuple[int, bool]:
+    """Check and insert in one transaction after the provider has accepted the purchase."""
+    with closing(connect()) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = _find_order(connection, customer_id, request_id)
+        if existing is not None:
+            return existing["id"], False
+        cursor = connection.execute(
+            "INSERT INTO orders (customer_id, request_id, status, provider_order_id, total, charged, created_at)"
+            " VALUES (?, ?, 'confirmed', ?, ?, ?, ?)",
+            (customer_id, request_id, provider_order_id, total, charged, clock.timestamp()),
+        )
+        order_id = cursor.lastrowid
+        _insert_lines(connection, order_id, lines)
+    return order_id, True
 
 
 def _insert_lines(connection: sqlite3.Connection, order_id: int, lines: list[dict]) -> None:
@@ -97,16 +99,19 @@ def get_order(order_id):
     return order
 
 
-def find_order(customer_id, request_id):
-    """The order this customer already made with this request_id, or None."""
-    connection = connect()
-    row = connection.execute(
+def _find_order(
+    connection: sqlite3.Connection, customer_id: str, request_id: str,
+) -> sqlite3.Row | None:
+    return connection.execute(
         "SELECT * FROM orders WHERE customer_id = ? AND request_id = ? ORDER BY id LIMIT 1",
         (customer_id, request_id),
     ).fetchone()
-    order = to_order(connection, row)
-    connection.close()
-    return order
+
+
+def find_order(customer_id: str, request_id: str) -> dict | None:
+    """The order this customer already made with this request_id, or None."""
+    with closing(connect()) as connection:
+        return to_order(connection, _find_order(connection, customer_id, request_id))
 
 
 def orders_of_customer(customer_id):

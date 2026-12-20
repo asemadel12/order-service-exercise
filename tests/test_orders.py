@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
 
 import provider
@@ -179,3 +181,21 @@ def test_refund_failure_can_be_retried_after_provider_cancelled(client, monkeypa
 
     assert client.post(f"{path}/cancel").json()["charged"] == 0
     assert provider.get_order(order["provider_order_id"]).body["order"]["amount_cents"] == 0
+
+
+def test_concurrent_identical_requests_create_one_purchase(client, monkeypatch):
+    both_at_provider = Barrier(2, timeout=5)
+    actual_place_order = provider_client.place_order
+
+    def place_together(*args):
+        order = actual_place_order(*args)
+        both_at_provider.wait()
+        return order
+
+    monkeypatch.setattr(provider_client, "place_order", place_together)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: place(client, {"KETTLE": 1}), range(2)))
+    assert sorted(response.status_code for response in responses) == [200, 201]
+    assert responses[0].json() == responses[1].json()
+    assert len(client.get("/customers/cust-1").json()["orders"]) == 1
+    assert len(provider.list_orders().body["orders"]) == 1

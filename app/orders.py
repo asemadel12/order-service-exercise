@@ -30,12 +30,13 @@ def create_order(customer_id: str, request_id: str, items: list[dict]) -> tuple[
         log.error("orders", "failed", reason="provider_unavailable", customer=customer_id, request_id=request_id)
         raise
 
-    order_id = db.save_order(
+    order_id, created = db.save_order(
         customer_id, request_id, provider_order["id"], priced["lines"],
         priced["total"], provider_order["amount_cents"] / 100,
     )
-    log.info("orders", "stored", order=order_id, total=priced["total"], provider_order=provider_order["id"])
-    return db.get_order(order_id), True
+    if created:
+        log.info("orders", "stored", order=order_id, total=priced["total"], provider_order=provider_order["id"])
+    return db.get_order(order_id), created
 
 
 def cancel_order(order_id: int) -> dict:

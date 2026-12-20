@@ -25,8 +25,18 @@ def test_repair_reconciles_a_different_week(client):
     correct_link = create_historical_order("kept", "shopper", items, 1998)
     duplicate_link = create_historical_order("duplicate", "shopper", items, 1998)
     orphan = create_historical_order("orphan", "other", items, 1998)
-    kept = db.save_order("shopper", "purchase", correct_link, lines, 19.99, 19.99)
-    duplicate = db.save_order("shopper", "purchase", duplicate_link, lines, 19.99, 19.99)
+    kept, _ = db.save_order("shopper", "purchase", correct_link, lines, 19.99, 19.99)
+    with sqlite3.connect(config.orders_db()) as connection:
+        duplicate = connection.execute(
+            "INSERT INTO orders (customer_id, request_id, status, provider_order_id, total, charged, created_at)"
+            " SELECT customer_id, request_id, status, ?, total, charged, created_at FROM orders WHERE id = ?",
+            (duplicate_link, kept),
+        ).lastrowid
+        connection.execute(
+            "INSERT INTO order_lines (order_id, sku, quantity, unit_price, line_total)"
+            " SELECT ?, sku, quantity, unit_price, line_total FROM order_lines WHERE order_id = ?",
+            (duplicate, kept),
+        )
     refused = provider.create_order(
         "refused", "shopper", items + [{"sku": "GRINDER", "quantity": 1001}], 5000,
     )
@@ -62,7 +72,7 @@ def test_repair_does_not_repeat_top_up_after_local_write_failure(client, monkeyp
     items = [{"sku": "TEA-GREEN", "quantity": 3}]
     provider_id = create_historical_order("underpaid", "shopper", items, 1201)
     historical_lines = [{"sku": "TEA-GREEN", "quantity": 3, "unit_price": 4.45, "line_total": 12.01}]
-    order_id = db.save_order("shopper", "request", provider_id, historical_lines, 12.01, 12.01)
+    order_id, _ = db.save_order("shopper", "request", provider_id, historical_lines, 12.01, 12.01)
     real_set_amount = provider.set_amount
     payment_changes = []
 
