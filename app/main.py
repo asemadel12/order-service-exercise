@@ -75,6 +75,9 @@ def create_order(request: OrderRequest, response: Response):
         raise HTTPException(status_code=409, detail="Out of stock: " + str(refused))
     except orders.RequestConflict:
         raise HTTPException(status_code=409, detail="Request ID already used with a different cart")
+    except orders.OrderStorageUnavailable:
+        log.info("api", "response", status=503, customer=request.customer_id, request_id=request.request_id)
+        raise HTTPException(status_code=503, detail="Could not save the order")
     except orders.ProviderUnavailable as error:
         log.info("api", "response", status=503, customer=request.customer_id, request_id=request.request_id)
         headers = {"Retry-After": str(error.retry_after)} if error.retry_after is not None else None

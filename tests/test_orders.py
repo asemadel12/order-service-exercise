@@ -1,11 +1,11 @@
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from types import SimpleNamespace
 
 import provider
-import pytest
 
-from app import db, provider_client
+from app import db, provider_client, repair
 from tests.conftest import place
 
 
@@ -140,19 +140,64 @@ def test_refused_cart_releases_partial_hold(client):
     assert provider.stock("KETTLE") == 1
 
 
-def test_recovers_provider_order_after_local_save_fails(client, monkeypatch):
-    def fail_save(*args, **kwargs):
-        raise RuntimeError("simulated local write failure")
+def fail_insert_lines(*args):
+    raise sqlite3.OperationalError("simulated local write failure")
 
+
+def test_save_failure_refunds_without_a_client_retry(client, monkeypatch):
+    monkeypatch.setattr(db, "_insert_lines", fail_insert_lines)
+    assert place(client, {"TEAPOT": 1}).status_code == 503
+
+    assert client.get("/customers/cust-1").json()["orders"] == []
+    charged_orders = provider.list_orders().body["orders"]
+    assert len(charged_orders) == 1
+    assert charged_orders[0]["status"] == "cancelled"
+    assert charged_orders[0]["amount_cents"] == 0
+    assert provider.stock("TEAPOT") == 1000
+
+
+def test_can_retry_same_purchase_after_save_failure_and_refund(client, monkeypatch):
     with monkeypatch.context() as patch:
-        patch.setattr(db, "save_order", fail_save)
-        with pytest.raises(RuntimeError, match="simulated local write failure"):
-            place(client, {"TEAPOT": 1})
+        patch.setattr(db, "_insert_lines", fail_insert_lines)
+        assert place(client, {"TEAPOT": 1}).status_code == 503
 
     assert place(client, {"TEAPOT": 2}).status_code == 409
     assert place(client, {"TEAPOT": 1}).status_code == 201
     assert place(client, {"TEAPOT": 1}).status_code == 200
-    assert len(provider.list_orders().body["orders"]) == 1
+    orders = provider.list_orders().body["orders"]
+    assert sorted((order["status"], order["amount_cents"]) for order in orders) == [
+        ("cancelled", 0), ("live", 2160),
+    ]
+
+
+def test_save_error_after_commit_does_not_refund_a_saved_order(client, monkeypatch):
+    actual_save = db.save_order
+
+    def fail_after_commit(*args):
+        actual_save(*args)
+        raise sqlite3.OperationalError("simulated lost commit acknowledgement")
+
+    monkeypatch.setattr(db, "save_order", fail_after_commit)
+    created = place(client, {"TEAPOT": 1})
+    assert created.status_code == 201
+    assert place(client, {"TEAPOT": 1}).json() == created.json()
+    at_provider = provider.get_order(created.json()["provider_order_id"]).body["order"]
+    assert at_provider["status"] == "live"
+    assert at_provider["amount_cents"] == 2160
+
+
+def test_repair_completes_failed_refund_without_a_client_retry(client, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_insert_lines", fail_insert_lines)
+        patch.setattr(provider, "set_amount", lambda *_: SimpleNamespace(status=503))
+        assert place(client, {"TEAPOT": 1}).status_code == 503
+
+    at_provider = provider.list_orders().body["orders"][0]
+    assert at_provider["status"] == "cancelled"
+    assert at_provider["amount_cents"] == 2160
+    assert repair.run()["cancellations"] == 1
+    assert provider.get_order(at_provider["id"]).body["order"]["amount_cents"] == 0
+    assert set(repair.run().values()) == {0}
 
 
 def test_a_long_wait_blocks_other_customers_without_calling_provider(client, monkeypatch):
@@ -183,19 +228,18 @@ def test_refund_failure_can_be_retried_after_provider_cancelled(client, monkeypa
     assert provider.get_order(order["provider_order_id"]).body["order"]["amount_cents"] == 0
 
 
-def test_concurrent_identical_requests_create_one_purchase(client, monkeypatch):
-    both_at_provider = Barrier(2, timeout=5)
-    actual_place_order = provider_client.place_order
+def test_concurrent_identical_requests_create_one_purchase(client):
+    both_clients = Barrier(2, timeout=5)
 
-    def place_together(*args):
-        order = actual_place_order(*args)
-        both_at_provider.wait()
-        return order
+    def place_together():
+        both_clients.wait()
+        return place(client, {"KETTLE": 1})
 
-    monkeypatch.setattr(provider_client, "place_order", place_together)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        responses = list(pool.map(lambda _: place(client, {"KETTLE": 1}), range(2)))
+        requests = [pool.submit(place_together) for _ in range(2)]
+        responses = [request.result() for request in requests]
     assert sorted(response.status_code for response in responses) == [200, 201]
     assert responses[0].json() == responses[1].json()
     assert len(client.get("/customers/cust-1").json()["orders"]) == 1
     assert len(provider.list_orders().body["orders"]) == 1
+    assert len(provider.calls()) == 1

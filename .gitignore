@@ -12,5 +12,4 @@ __pycache__/
 *.key
 *.p12
 *.pfx
-AI-LOG/
 !provider/__init__.pyc

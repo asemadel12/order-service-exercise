@@ -19,6 +19,21 @@ def create_historical_order(
     return reply.body["order"]["id"]
 
 
+def copy_historical_order(order_id: int, provider_id: str) -> int:
+    with sqlite3.connect(config.orders_db()) as connection:
+        duplicate = connection.execute(
+            "INSERT INTO orders (customer_id, request_id, status, provider_order_id, total, charged, created_at)"
+            " SELECT customer_id, request_id, status, ?, total, charged, created_at FROM orders WHERE id = ?",
+            (provider_id, order_id),
+        ).lastrowid
+        connection.execute(
+            "INSERT INTO order_lines (order_id, sku, quantity, unit_price, line_total)"
+            " SELECT ?, sku, quantity, unit_price, line_total FROM order_lines WHERE order_id = ?",
+            (duplicate, order_id),
+        )
+        return duplicate
+
+
 def test_repair_reconciles_a_different_week(client):
     items = [{"sku": "KETTLE", "quantity": 1}]
     lines = pricing.price_cart(items)["lines"]
@@ -26,17 +41,7 @@ def test_repair_reconciles_a_different_week(client):
     duplicate_link = create_historical_order("duplicate", "shopper", items, 1998)
     orphan = create_historical_order("orphan", "other", items, 1998)
     kept, _ = db.save_order("shopper", "purchase", correct_link, lines, 19.99, 19.99)
-    with sqlite3.connect(config.orders_db()) as connection:
-        duplicate = connection.execute(
-            "INSERT INTO orders (customer_id, request_id, status, provider_order_id, total, charged, created_at)"
-            " SELECT customer_id, request_id, status, ?, total, charged, created_at FROM orders WHERE id = ?",
-            (duplicate_link, kept),
-        ).lastrowid
-        connection.execute(
-            "INSERT INTO order_lines (order_id, sku, quantity, unit_price, line_total)"
-            " SELECT ?, sku, quantity, unit_price, line_total FROM order_lines WHERE order_id = ?",
-            (duplicate, kept),
-        )
+    duplicate = copy_historical_order(kept, duplicate_link)
     refused = provider.create_order(
         "refused", "shopper", items + [{"sku": "GRINDER", "quantity": 1001}], 5000,
     )
@@ -65,6 +70,39 @@ def test_repair_reconciles_a_different_week(client):
     assert credits[1][0] == -5
     assert "Historical repair" in credits[1][1]
     assert client.get("/customers/shopper").json()["credit"] == 25.00
+    assert set(repair.run().values()) == {0}
+
+
+@pytest.mark.parametrize("cancel_oldest", [True, False])
+def test_repair_preserves_oldest_order_status_when_duplicate_statuses_differ(
+    client, cancel_oldest,
+):
+    items = [{"sku": "KETTLE", "quantity": 1}]
+    lines = pricing.price_cart(items)["lines"]
+    oldest_provider = create_historical_order("first", "shopper", items, 1999)
+    newer_provider = create_historical_order("later", "shopper", items, 1999)
+    oldest, _ = db.save_order("shopper", "purchase", oldest_provider, lines, 19.99, 19.99)
+    newer = copy_historical_order(oldest, newer_provider)
+    cancelled_id = oldest if cancel_oldest else newer
+    cancelled_provider = oldest_provider if cancel_oldest else newer_provider
+    assert client.post(f"/orders/{cancelled_id}/cancel").status_code == 200
+
+    repair.run()
+    replay = client.post("/orders", json={
+        "customer_id": "shopper", "request_id": "purchase", "items": items,
+    })
+    assert replay.status_code == 200
+    assert replay.json()["order_id"] == oldest
+    assert replay.json()["status"] == ("cancelled" if cancel_oldest else "confirmed")
+    assert replay.json()["charged"] == (0 if cancel_oldest else 19.99)
+    assert db.get_order(newer)["status"] == "cancelled"
+    assert db.get_order(newer)["charged"] == 0
+    assert provider.get_order(cancelled_provider).body["order"]["amount_cents"] == 0
+    at_provider = {order["id"]: order for order in provider.list_orders().body["orders"]}
+    assert at_provider[newer_provider]["status"] == "cancelled"
+    assert at_provider[newer_provider]["amount_cents"] == 0
+    assert at_provider[oldest_provider]["status"] == ("cancelled" if cancel_oldest else "live")
+    assert at_provider[oldest_provider]["amount_cents"] == (0 if cancel_oldest else 1999)
     assert set(repair.run().values()) == {0}
 
 

@@ -5,6 +5,7 @@ import json
 import math
 import threading
 import time
+from itertools import count
 
 import provider
 
@@ -51,12 +52,32 @@ def _create(reference: str, customer_id: str, items: list[dict], amount_cents: i
 def place_order(customer_id: str, request_id: str, priced: dict) -> dict:
     """Create or recover a provider order for this purchase."""
     key = json.dumps([customer_id, request_id], ensure_ascii=True)
-    reference = "purchase-" + hashlib.sha256(key.encode("ascii")).hexdigest()
+    base_reference = "purchase-" + hashlib.sha256(key.encode("ascii")).hexdigest()
     items = [
         {"sku": line["sku"], "quantity": line["quantity"]} for line in priced["lines"]
     ]
     amount_cents = pricing.to_cents(priced["total"])
 
+    for version in count():
+        reference = f"{base_reference}-{version}" if version else base_reference
+        order = _place_with_reference(reference, customer_id, items, amount_cents)
+        if order["customer_id"] != customer_id:
+            raise ProviderUnavailable()
+        if pricing.merge_quantities(order["items"]) != pricing.merge_quantities(items):
+            raise RequestConflict()
+        if order["status"] == "cancelled":
+            # A missing local purchase can have a cancelled attempt after compensation.
+            if order["amount_cents"] != 0:
+                cancel_and_refund(order["id"])
+            continue
+        if order["status"] == "live" and order["amount_cents"] == amount_cents:
+            return order
+        raise ProviderUnavailable()
+
+
+def _place_with_reference(
+    reference: str, customer_id: str, items: list[dict], amount_cents: int,
+) -> dict:
     for attempt in range(1, config.MAX_ATTEMPTS + 1):
         try:
             reply = _create(reference, customer_id, items, amount_cents)
@@ -67,7 +88,7 @@ def place_order(customer_id: str, request_id: str, priced: dict) -> dict:
             except provider.ProviderTimeout:
                 lookup = None
             if lookup is not None and lookup.status == 200:
-                return _matching_order(lookup.body["order"], customer_id, items, amount_cents)
+                return lookup.body["order"]
             if attempt < config.MAX_ATTEMPTS:
                 time.sleep(config.RETRY_PAUSE)
             continue
@@ -75,9 +96,9 @@ def place_order(customer_id: str, request_id: str, priced: dict) -> dict:
         log.info("provider", "create_reply", attempt=attempt, reference=reference,
                  customer=customer_id, status=reply.status)
         if reply.status == 200:
-            return _matching_order(reply.body["order"], customer_id, items, amount_cents)
+            return reply.body["order"]
         if reply.status == 409 and reply.body.get("error") == "duplicate_reference":
-            return _matching_order(reply.body["order"], customer_id, items, amount_cents)
+            return reply.body["order"]
         if reply.status == 422:
             release_hold(reference)
             if reply.body.get("error") == "insufficient_stock":
@@ -90,18 +111,6 @@ def place_order(customer_id: str, request_id: str, priced: dict) -> dict:
             time.sleep(config.RETRY_PAUSE)
 
     raise ProviderUnavailable()
-
-
-def _matching_order(
-    order: dict, customer_id: str, items: list[dict], amount_cents: int,
-) -> dict:
-    if order["customer_id"] != customer_id:
-        raise ProviderUnavailable()
-    if pricing.merge_quantities(order["items"]) != pricing.merge_quantities(items):
-        raise RequestConflict()
-    if order["status"] != "live" or order["amount_cents"] != amount_cents:
-        raise ProviderUnavailable()
-    return order
 
 
 def release_hold(reference: str) -> None:
