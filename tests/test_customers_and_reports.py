@@ -41,3 +41,25 @@ def test_the_report_for_a_day_without_orders(client):
     report = client.get("/reports/daily", params={"date": "2020-01-01"}).json()
     assert report["orders"] == 0
     assert report["revenue"] == 0
+
+
+def test_shop_credit_accepts_cap_and_refuses_more(client):
+    path = "/customers/cust-7/credit"
+    assert client.post(path, json={"amount": 24.99, "note": "First credit"}).status_code == 200
+    at_limit = client.post(path, json={"amount": 0.01, "note": "Remaining credit"})
+    assert at_limit.json()["credit"] == 25.00
+    assert client.post(path, json={"amount": 0.01, "note": "Excess"}).status_code == 409
+    assert client.get("/customers/cust-7").json()["credit"] == 25.00
+
+
+def test_daily_report_ignores_cancelled_orders(client):
+    cancelled = place(client, {"KETTLE": 2}, request_id="a").json()
+    place(client, {"COFFEE": 1}, request_id="b")
+    assert client.post(f'/orders/{cancelled["order_id"]}/cancel').status_code == 200
+
+    assert client.get("/reports/daily").json() == {
+        "date": clock.today(),
+        "orders": 1,
+        "revenue": 6.21,
+        "units_sold": {"COFFEE": 1},
+    }

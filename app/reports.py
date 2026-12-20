@@ -1,9 +1,9 @@
 """The daily sales report that finance reads each morning."""
 
-from app import db
+from app import db, pricing
 
 
-def daily(date):
+def daily(date: str) -> dict:
     """Orders and revenue for one day (date is text like 2026-11-03)."""
     orders = db.orders_on(date)
     units = {}
@@ -13,6 +13,6 @@ def daily(date):
     return {
         "date": date,
         "orders": len(orders),
-        "revenue": round(sum(order["total"] for order in orders), 2),
+        "revenue": sum(pricing.to_cents(order["total"]) for order in orders) / 100,
         "units_sold": units,
     }

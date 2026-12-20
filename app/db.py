@@ -1,8 +1,15 @@
 """Stores orders and customer credit in a SQLite file (see config.orders_db)."""
 
 import sqlite3
+from contextlib import closing
 
-from app import clock, config
+from app import clock, config, pricing
+
+MAX_CREDIT_CENTS = 2500
+
+
+class CreditLimitExceeded(Exception):
+    pass
 
 
 def connect():
@@ -107,10 +114,11 @@ def orders_of_customer(customer_id):
 
 
 def orders_on(date):
-    """The orders placed on a date (text like 2026-11-03), oldest first."""
+    """Confirmed orders placed on a date (text like 2026-11-03), oldest first."""
     connection = connect()
     rows = connection.execute(
-        "SELECT * FROM orders WHERE substr(created_at, 1, 10) = ? ORDER BY id", (date,)
+        "SELECT * FROM orders WHERE status = 'confirmed' AND substr(created_at, 1, 10) = ? ORDER BY id",
+        (date,),
     ).fetchall()
     orders = [to_order(connection, row) for row in rows]
     connection.close()
@@ -147,22 +155,27 @@ def to_order(connection, row):
 
 # --- Customer credit ---------------------------------------------------------------
 
-def add_credit(customer_id, amount, note):
-    """Give a customer credit to spend in the shop. Returns the new balance."""
-    connection = connect()
-    connection.execute(
-        "INSERT INTO credits (customer_id, amount, note, created_at) VALUES (?, ?, ?, ?)",
-        (customer_id, amount, note, clock.timestamp()),
-    )
-    connection.commit()
-    connection.close()
-    return credit_balance(customer_id)
+def add_credit(customer_id: str, amount_cents: int, note: str) -> float:
+    """Check the credit cap and update the balance as one write transaction."""
+    with closing(connect()) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        balance = _credit_cents(connection, customer_id) + amount_cents
+        if balance > MAX_CREDIT_CENTS:
+            raise CreditLimitExceeded()
+        connection.execute(
+            "INSERT INTO credits (customer_id, amount, note, created_at) VALUES (?, ?, ?, ?)",
+            (customer_id, amount_cents / 100, note, clock.timestamp()),
+        )
+    return balance / 100
 
 
-def credit_balance(customer_id):
-    connection = connect()
+def _credit_cents(connection: sqlite3.Connection, customer_id: str) -> int:
     row = connection.execute(
         "SELECT COALESCE(SUM(amount), 0) FROM credits WHERE customer_id = ?", (customer_id,)
     ).fetchone()
-    connection.close()
-    return round(row[0], 2)
+    return pricing.to_cents(row[0])
+
+
+def credit_balance(customer_id: str) -> float:
+    with closing(connect()) as connection:
+        return _credit_cents(connection, customer_id) / 100

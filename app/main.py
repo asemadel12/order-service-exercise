@@ -117,10 +117,16 @@ def get_customer(customer_id: str):
 
 
 @app.post("/customers/{customer_id}/credit")
-def add_credit(customer_id: str, credit: CreditRequest):
+def add_credit(customer_id: str, credit: CreditRequest) -> dict:
     """Support staff give a customer shop credit, for example to say sorry."""
-    balance = db.add_credit(customer_id, credit.amount, credit.note)
-    log.info("credit", "added", customer=customer_id, amount=credit.amount)
+    amount_cents = pricing.to_cents(credit.amount)
+    if amount_cents == 0:
+        raise HTTPException(status_code=422, detail="Credit must round to at least one cent")
+    try:
+        balance = db.add_credit(customer_id, amount_cents, credit.note)
+    except db.CreditLimitExceeded:
+        raise HTTPException(status_code=409, detail="Shop credit cannot exceed 25.00")
+    log.info("credit", "added", customer=customer_id, amount=amount_cents / 100)
     return {"customer_id": customer_id, "credit": balance}
 
 
