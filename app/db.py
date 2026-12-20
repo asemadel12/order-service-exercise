@@ -52,13 +52,16 @@ def init():
 
 # --- Orders ----------------------------------------------------------------------
 
-def save_order(customer_id, request_id, provider_order_id, lines, total):
+def save_order(
+    customer_id: str, request_id: str, provider_order_id: str,
+    lines: list[dict], total: float, charged: float,
+) -> int:
     """Insert a confirmed order with its lines and return its id."""
     connection = connect()
     cursor = connection.execute(
         "INSERT INTO orders (customer_id, request_id, status, provider_order_id, total, charged, created_at)"
         " VALUES (?, ?, 'confirmed', ?, ?, ?, ?)",
-        (customer_id, request_id, provider_order_id, total, total, clock.timestamp()),
+        (customer_id, request_id, provider_order_id, total, charged, clock.timestamp()),
     )
     order_id = cursor.lastrowid
     for line in lines:

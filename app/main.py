@@ -10,11 +10,12 @@ from app.catalog import PRODUCTS
 
 app = FastAPI(title="Order service")
 db.init()
+MAX_PRODUCT_QUANTITY = 1000
 
 
 class Item(BaseModel):
     sku: str
-    quantity: int = Field(gt=0, le=1000)
+    quantity: int = Field(gt=0, le=MAX_PRODUCT_QUANTITY)
 
 
 class Cart(BaseModel):
@@ -32,12 +33,19 @@ class CreditRequest(BaseModel):
     note: str = Field(min_length=1, max_length=200)
 
 
-def check_items(items):
-    """Turn the request's items into plain dicts, refusing unknown products."""
+def check_items(items: list[Item]) -> list[dict]:
+    """Validate products and quantities for the whole cart."""
     for item in items:
         if item.sku not in PRODUCTS:
             raise HTTPException(status_code=422, detail="Unknown product: " + item.sku)
-    return [{"sku": item.sku, "quantity": item.quantity} for item in items]
+    quantities = pricing.merge_quantities(
+        [{"sku": item.sku, "quantity": item.quantity} for item in items]
+    )
+    if any(quantity > MAX_PRODUCT_QUANTITY for quantity in quantities.values()):
+        raise HTTPException(
+            status_code=422, detail=f"Quantity per product must be at most {MAX_PRODUCT_QUANTITY}",
+        )
+    return [{"sku": sku, "quantity": quantity} for sku, quantity in quantities.items()]
 
 
 # --- Prices and stock ----------------------------------------------------------------

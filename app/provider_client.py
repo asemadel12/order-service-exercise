@@ -55,7 +55,7 @@ def place_order(customer_id: str, request_id: str, priced: dict) -> dict:
     items = [
         {"sku": line["sku"], "quantity": line["quantity"]} for line in priced["lines"]
     ]
-    amount_cents = int(priced["total"] * 100)
+    amount_cents = pricing.to_cents(priced["total"])
 
     for attempt in range(1, config.MAX_ATTEMPTS + 1):
         try:

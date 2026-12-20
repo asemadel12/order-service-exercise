@@ -25,6 +25,13 @@ def test_the_provider_gets_the_order(client):
     assert at_provider["status"] == "live"
 
 
+def test_kettle_amount_is_sent_and_stored_as_1999_cents(client):
+    order = place(client, {"KETTLE": 1}).json()
+    at_provider = provider.get_order(order["provider_order_id"]).body["order"]
+    assert at_provider["amount_cents"] == 1999
+    assert order["charged"] == order["total"] == 19.99
+
+
 def test_the_same_request_again_returns_the_same_order(client):
     first = place(client, {"GRINDER": 1})
     second = place(client, {"GRINDER": 1})
