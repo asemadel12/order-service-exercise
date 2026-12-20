@@ -111,6 +111,20 @@ def release_hold(reference: str) -> None:
         raise ProviderUnavailable()
 
 
+def list_orders() -> list[dict]:
+    reply = provider.list_orders()
+    if reply.status != 200:
+        raise ProviderUnavailable()
+    return reply.body["orders"]
+
+
+def list_holds() -> list[dict]:
+    reply = provider.list_holds()
+    if reply.status != 200:
+        raise ProviderUnavailable()
+    return reply.body["holds"]
+
+
 def set_amount(provider_order_id: str, amount_cents: int) -> dict:
     reply = provider.set_amount(provider_order_id, amount_cents)
     if reply.status != 200 or reply.body["order"]["amount_cents"] != amount_cents:

@@ -50,9 +50,10 @@ def init():
         """
     )
     # Order numbers start at 1001.
-    if connection.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0:
-        connection.execute("DELETE FROM sqlite_sequence WHERE name = 'orders'")
-        connection.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('orders', 1000)")
+    connection.execute(
+        "INSERT INTO sqlite_sequence (name, seq)"
+        " SELECT 'orders', 1000 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'orders')"
+    )
     connection.commit()
     connection.close()
 
@@ -71,14 +72,20 @@ def save_order(
         (customer_id, request_id, provider_order_id, total, charged, clock.timestamp()),
     )
     order_id = cursor.lastrowid
-    for line in lines:
-        connection.execute(
-            "INSERT INTO order_lines (order_id, sku, quantity, unit_price, line_total) VALUES (?, ?, ?, ?, ?)",
-            (order_id, line["sku"], line["quantity"], line["unit_price"], line["line_total"]),
-        )
+    _insert_lines(connection, order_id, lines)
     connection.commit()
     connection.close()
     return order_id
+
+
+def _insert_lines(connection: sqlite3.Connection, order_id: int, lines: list[dict]) -> None:
+    connection.executemany(
+        "INSERT INTO order_lines (order_id, sku, quantity, unit_price, line_total) VALUES (?, ?, ?, ?, ?)",
+        [
+            (order_id, line["sku"], line["quantity"], line["unit_price"], line["line_total"])
+            for line in lines
+        ],
+    )
 
 
 def get_order(order_id):
@@ -133,6 +140,37 @@ def mark_cancelled(order_id):
     connection.close()
 
 
+def orders_for_repair() -> list[dict]:
+    """Read order headers and lines in bulk for reconciliation."""
+    with closing(connect()) as connection:
+        headers = connection.execute("SELECT * FROM orders ORDER BY id").fetchall()
+        lines = connection.execute("SELECT * FROM order_lines ORDER BY rowid").fetchall()
+    lines_by_order: dict[int, list[dict]] = {row["id"]: [] for row in headers}
+    for line in lines:
+        item = dict(line)
+        lines_by_order[item.pop("order_id")].append(item)
+    orders = []
+    for header in headers:
+        order = dict(header)
+        order_id = order.pop("id")
+        orders.append({**order, "order_id": order_id, "lines": lines_by_order[order_id]})
+    return orders
+
+
+def update_repaired_order(
+    order_id: int, status: str, total: float, charged: float, lines: list[dict] | None,
+) -> None:
+    """Persist the reconciled status, charge, and any changed lines together."""
+    with closing(connect()) as connection, connection:
+        connection.execute(
+            "UPDATE orders SET status = ?, total = ?, charged = ? WHERE id = ?",
+            (status, total, charged, order_id),
+        )
+        if lines is not None:
+            connection.execute("DELETE FROM order_lines WHERE order_id = ?", (order_id,))
+            _insert_lines(connection, order_id, lines)
+
+
 def to_order(connection, row):
     if row is None:
         return None
@@ -179,3 +217,25 @@ def _credit_cents(connection: sqlite3.Connection, customer_id: str) -> int:
 def credit_balance(customer_id: str) -> float:
     with closing(connect()) as connection:
         return _credit_cents(connection, customer_id) / 100
+
+
+def cap_existing_credits() -> list[tuple[str, int]]:
+    """Append one adjustment for each balance above the cap."""
+    corrections = []
+    with closing(connect()) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        balances = connection.execute(
+            "SELECT customer_id, SUM(amount) AS balance FROM credits GROUP BY customer_id ORDER BY customer_id"
+        ).fetchall()
+        for row in balances:
+            excess = pricing.to_cents(row["balance"]) - MAX_CREDIT_CENTS
+            if excess > 0:
+                corrections.append((row["customer_id"], -excess))
+        connection.executemany(
+            "INSERT INTO credits (customer_id, amount, note, created_at) VALUES (?, ?, ?, ?)",
+            [
+                (customer_id, cents / 100, "Historical repair: balance capped at 25.00", clock.timestamp())
+                for customer_id, cents in corrections
+            ],
+        )
+    return corrections
