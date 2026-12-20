@@ -1,5 +1,16 @@
 .venv/
+venv/
+.env
+.env.*
 __pycache__/
+*.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 *.tmp
+*.pem
+*.key
+*.p12
+*.pfx
+AI-LOG/
 !provider/__init__.pyc
