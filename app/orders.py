@@ -1,26 +1,28 @@
 """Creates and cancels orders."""
 
 from app import db, log, pricing, provider_client
-from app.provider_client import OutOfStock, ProviderUnavailable  # noqa: F401  (main.py catches these)
+from app.provider_client import OutOfStock, ProviderUnavailable, RequestConflict
 
 
 class NoSuchOrder(Exception):
     pass
 
 
-def create_order(customer_id, request_id, items):
+def create_order(customer_id: str, request_id: str, items: list[dict]) -> tuple[dict, bool]:
     """Returns (order, created). created is False if the order already existed."""
     log.info("orders", "request", customer=customer_id, request_id=request_id,
              items=",".join("%s:%d" % (item["sku"], item["quantity"]) for item in items))
 
     existing = db.find_order(customer_id, request_id)
     if existing is not None:
+        if pricing.merge_quantities(items) != pricing.merge_quantities(existing["lines"]):
+            raise RequestConflict()
         log.info("orders", "seen_before", order=existing["order_id"])
         return existing, False
 
     priced = pricing.price_cart(items)
     try:
-        provider_order = provider_client.place_order(customer_id, priced)
+        provider_order = provider_client.place_order(customer_id, request_id, priced)
     except OutOfStock as refused:
         log.info("orders", "refused", reason="out_of_stock", sku=refused)
         raise
@@ -33,7 +35,7 @@ def create_order(customer_id, request_id, items):
     return db.get_order(order_id), True
 
 
-def cancel_order(order_id):
+def cancel_order(order_id: int) -> dict:
     """The customer changed their mind. Cancelling twice is fine."""
     order = db.get_order(order_id)
     if order is None:

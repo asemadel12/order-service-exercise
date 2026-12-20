@@ -65,9 +65,12 @@ def create_order(request: OrderRequest, response: Response):
     except orders.OutOfStock as refused:
         log.info("api", "response", status=409, customer=request.customer_id, request_id=request.request_id)
         raise HTTPException(status_code=409, detail="Out of stock: " + str(refused))
-    except orders.ProviderUnavailable:
+    except orders.RequestConflict:
+        raise HTTPException(status_code=409, detail="Request ID already used with a different cart")
+    except orders.ProviderUnavailable as error:
         log.info("api", "response", status=503, customer=request.customer_id, request_id=request.request_id)
-        raise HTTPException(status_code=503, detail="Could not reach the fulfilment provider")
+        headers = {"Retry-After": str(error.retry_after)} if error.retry_after is not None else None
+        raise HTTPException(status_code=503, detail=str(error), headers=headers)
     if not created:
         response.status_code = 200
     log.info("api", "response", status=response.status_code or 201, order=order["order_id"])
@@ -89,6 +92,8 @@ def cancel_order(order_id: int = Path(gt=0, le=2**31)):
         return orders.cancel_order(order_id)
     except orders.NoSuchOrder:
         raise HTTPException(status_code=404, detail="No such order")
+    except orders.ProviderUnavailable as error:
+        raise HTTPException(status_code=503, detail=str(error))
 
 
 # --- Customers ----------------------------------------------------------------------

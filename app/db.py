@@ -84,7 +84,7 @@ def find_order(customer_id, request_id):
     """The order this customer already made with this request_id, or None."""
     connection = connect()
     row = connection.execute(
-        "SELECT * FROM orders WHERE customer_id = ? AND request_id = ?",
+        "SELECT * FROM orders WHERE customer_id = ? AND request_id = ? ORDER BY id LIMIT 1",
         (customer_id, request_id),
     ).fetchone()
     order = to_order(connection, row)

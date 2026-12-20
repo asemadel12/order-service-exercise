@@ -1,4 +1,9 @@
+from types import SimpleNamespace
+
 import provider
+import pytest
+
+from app import db, provider_client
 from tests.conftest import place
 
 
@@ -55,11 +60,22 @@ def test_one_timeout_and_the_order_still_goes_through(client):
     response = place(client, {"KETTLE": 1})
     assert response.status_code == 201
     assert response.json()["status"] == "confirmed"
+    assert len(provider.calls()) == 1
+    assert len(provider.list_orders().body["orders"]) == 1
 
 
-def test_the_provider_keeps_timing_out(client):
-    provider.set_plan(["timeout", "timeout", "timeout"])
+def test_the_provider_keeps_timing_out(client, monkeypatch):
+    references = []
+
+    def unreachable(reference, *args, **kwargs):
+        references.append(reference)
+        raise provider.ProviderTimeout()
+
+    monkeypatch.setattr(provider, "create_order", unreachable)
     assert place(client, {"KETTLE": 1}).status_code == 503
+    assert len(references) == 3
+    assert len(set(references)) == 1
+    assert provider.list_orders().body["orders"] == []
 
 
 def test_a_short_wait_when_the_provider_is_busy(client):
@@ -84,3 +100,75 @@ def test_cancelling_twice_is_fine(client):
     order = place(client, {"GRINDER": 1}).json()
     client.post("/orders/%d/cancel" % order["order_id"])
     assert client.post("/orders/%d/cancel" % order["order_id"]).status_code == 200
+
+
+def test_reordered_and_split_cart_is_the_same_request(client):
+    first = place(client, {"TEAPOT": 1, "SPOON": 3})
+    second = client.post("/orders", json={
+        "customer_id": "cust-1", "request_id": "req-1", "items": [
+            {"sku": "SPOON", "quantity": 1},
+            {"sku": "TEAPOT", "quantity": 1},
+            {"sku": "SPOON", "quantity": 2},
+        ],
+    })
+    assert second.status_code == 200
+    assert second.json() == first.json()
+    assert len(provider.calls()) == 1
+
+
+def test_same_request_with_changed_cart_is_conflict(client):
+    assert place(client, {"GRINDER": 1}).status_code == 201
+    assert place(client, {"GRINDER": 2}).status_code == 409
+    assert len(provider.calls()) == 1
+
+
+def test_refused_cart_releases_partial_hold(client):
+    provider.reset(stock={"KETTLE": 1, "GRINDER": 0})
+    assert place(client, {"KETTLE": 1, "GRINDER": 1}).status_code == 409
+    assert provider.stock("KETTLE") == 1
+    assert provider.list_holds().body["holds"] == []
+    assert place(client, {"KETTLE": 1, "GRINDER": 1}).status_code == 409
+    assert provider.stock("KETTLE") == 1
+
+
+def test_recovers_provider_order_after_local_save_fails(client, monkeypatch):
+    def fail_save(*args, **kwargs):
+        raise RuntimeError("simulated local write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "save_order", fail_save)
+        with pytest.raises(RuntimeError, match="simulated local write failure"):
+            place(client, {"TEAPOT": 1})
+
+    assert place(client, {"TEAPOT": 2}).status_code == 409
+    assert place(client, {"TEAPOT": 1}).status_code == 201
+    assert place(client, {"TEAPOT": 1}).status_code == 200
+    assert len(provider.list_orders().body["orders"]) == 1
+
+
+def test_a_long_wait_blocks_other_customers_without_calling_provider(client, monkeypatch):
+    current = 100.0
+    monkeypatch.setattr(provider_client, "time", SimpleNamespace(monotonic=lambda: current))
+    provider.set_plan([("busy", 5.25)])
+
+    first = place(client, {"TEAPOT": 1})
+    assert first.status_code == 503
+    assert first.headers["Retry-After"] == "6"
+    current += 1
+    second = place(client, {"TEAPOT": 1}, customer_id="cust-2")
+    assert second.status_code == 503
+    assert second.headers["Retry-After"] == "5"
+    assert len(provider.calls()) == 1
+
+
+def test_refund_failure_can_be_retried_after_provider_cancelled(client, monkeypatch):
+    order = place(client, {"TEAPOT": 1}).json()
+    path = f'/orders/{order["order_id"]}'
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "set_amount", lambda *_: SimpleNamespace(status=503))
+        assert client.post(f"{path}/cancel").status_code == 503
+        assert client.get(path).json()["charged"] == 21.60
+        assert provider.get_order(order["provider_order_id"]).body["order"]["status"] == "cancelled"
+
+    assert client.post(f"{path}/cancel").json()["charged"] == 0
+    assert provider.get_order(order["provider_order_id"]).body["order"]["amount_cents"] == 0
